@@ -99,14 +99,9 @@ Lift(CMD& cmd, Motor& front_left_motor, Motor& front_right_motor,
      Motor& back_motor, const Param& param);
 ```
 
-前轴角度单位为 rad，速度单位为 rad/s。前轴参数包括位置/速度 PID、配置零点和动作
-预设；后轴参数包括调平 PID、速度 PID、方向标志、运动速度以及可选受阻阈值。姿态与
-角速度 Topic 名称可配置，默认分别为 `chassis_euler` 和 `chassis_gyro`。
+前轴角度和角速度单位分别为 rad、rad/s。将配置零点设为行程起点后，前轴相对角归一化到 [0, 2π)，可直接作为线性位置；机械行程需小于一圈，预设角按该零点配置。每侧下拨方向由 `front_*_deploy_direction` 配置（+1 或 -1），收起方向相反；位置环到达目标或出现反向速度需求时停止。后轴参数包括调平 PID、速度 PID、方向标志、运动速度以及可选受阻阈值。姿态与角速度 Topic 名称可配置，默认分别为 `chassis_euler` 和 `chassis_gyro`。
 
-Front angles use rad and angular speeds use rad/s. Front parameters include position and
-speed PIDs, configured zeros and action presets. Rear parameters include leveling and speed
-PIDs, direction, motion speed and optional blockage thresholds. Attitude and gyro Topic
-names are configurable and default to `chassis_euler` and `chassis_gyro`.
+Front angles and angular speeds use rad and rad/s. Set each configured zero at the stroke origin; the zero-relative angle is normalized to [0, 2π) and used directly as linear position. Mechanical travel must stay below one turn, and presets use that zero. Configure each deploy sign with `front_*_deploy_direction` (+1 or -1); retract uses the opposite sign. The position loop stops at the target and suppresses commands in the opposite direction. Rear parameters include leveling and speed PIDs, direction, motion speed and optional blockage thresholds. Attitude and gyro Topic names default to `chassis_euler` and `chassis_gyro`.
 
 创建顺序应为 `CMD`、三个电机、姿态 Topic 发布者、`Lift`，再创建 `EventBinder`。
 在 EventBinder 的模块列表中加入 `{"lift", lift}` 后，绑定形式例如：
@@ -129,19 +124,10 @@ front DM4340 motors, a rear RM3508 P19 with C620, and a chassis IMU.
 
 ## 反馈坐标 / Feedback Coordinates
 
-- 前轴角度为 DM 电机输出轴角度减去配置零点，不再次除以 DM 内部减速比。若机构工作行程
-  跨越单圈角差边界，需要另行实现角度展开。
-- 后轴用 RM 转子反馈的角度差累计相对位移，再除以 P19 减速比 `3591 / 187`。首次有效
-  反馈仅建立本次跟踪起点，不代表处于机械最低位；重新初始化后累计值重新从零开始。
-- 后轴跨圈累计假设相邻有效采样间转子位移小于半圈。该相对位置只供本次跟踪和受阻保持，
-  不代表机械绝对位置，也不作为端点判据。
+- 前轴单圈相对角为 DM 输出轴角减配置零点后归一化到 [0, 2π)，不再次除以 DM 内部减速比。零点应设在行程起点，机械行程须小于一圈；位置环直接使用该相对角作为线性位置。
+- 后轴用 RM 转子反馈的角度差累计相对位移，再除以 P19 减速比 `3591 / 187`。首次有效反馈建立本次跟踪起点，不代表机械最低位；重新初始化后累计值从零开始。
+- 后轴跨圈累计假设相邻有效采样间转子位移小于半圈；该相对位置只供本次跟踪和受阻保持，不代表机械绝对位置，也不作为端点判据。
 
-- Front angle is the DM output-shaft angle minus its configured zero; do not divide by the
-  DM's internal reduction again. A mechanism travel crossing the single-turn boundary needs
-  a separate unwrap implementation.
-- Rear relative travel accumulates RM rotor-angle deltas and divides by the P19 ratio
-  `3591 / 187`. The first valid feedback seeds the tracking origin and does not indicate the
-  mechanical lower stop; after reinitialization, accumulated travel starts from zero again.
-- Rear unwrapping assumes less than half a rotor turn between valid samples. This relative
-  angle is only for the current tracking session and blocked-position hold, not an absolute
-  mechanical position or endpoint criterion.
+- Front angle is the DM output-shaft angle minus its configured zero, normalized to [0, 2π); do not divide by the DM's internal reduction again. Set zero at the stroke origin and keep mechanical travel below one turn. The position loop uses this relative angle directly as linear position.
+- Rear relative travel accumulates RM rotor-angle deltas and divides by the P19 ratio `3591 / 187`. The first valid feedback seeds the tracking origin; it does not indicate the mechanical lower stop, and reinitialization starts the count at zero.
+- Rear unwrapping assumes less than half a rotor turn between valid samples. The relative angle is only for the current tracking session and blocked-position hold, not absolute mechanical position or an endpoint criterion.
