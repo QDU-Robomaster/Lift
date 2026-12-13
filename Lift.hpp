@@ -22,6 +22,7 @@ depends:
 #include "libxr_time.hpp"
 #include "message.hpp"
 #include "mutex.hpp"
+#include "cycle_value.hpp"
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -84,6 +85,8 @@ class Lift
     float front_left_retract_angle;   ///< 左前收起预设 / Front-left retraction preset
     float front_right_deploy_angle;   ///< 右前下拨预设 / Front-right deployment preset
     float front_right_retract_angle;  ///< 右前收起预设 / Front-right retraction preset
+    int8_t front_left_deploy_direction;   ///< 左前下拨角速度方向，±1 / Front-left deploy direction, ±1
+    int8_t front_right_deploy_direction;  ///< 右前下拨角速度方向，±1 / Front-right deploy direction, ±1
     bool reverse_flag;  ///< 后轴角度与 pitch 同向为 true / Rear angle follows pitch
     float back_deploy_omega;  ///< 后轴下拨速度 / Rear deployment speed
     float back_block_speed_threshold;  ///< 受阻低速阈值，rad/s；0 关闭检测 / Low speed threshold; 0 disables
@@ -122,6 +125,8 @@ class Lift
                              .front_left_retract_angle = 0.0f,
                              .front_right_deploy_angle = 0.0f,
                              .front_right_retract_angle = 0.0f,
+                             .front_left_deploy_direction = 1,
+                             .front_right_deploy_direction = 1,
                              .reverse_flag = false,
                              .back_deploy_omega = 0.0f,
                              .back_block_speed_threshold = 0.0f,
@@ -133,9 +138,9 @@ class Lift
         front_left_motor_(&front_left_motor),
         front_right_motor_(&front_right_motor),
         back_motor_(&back_motor),
-        pid_front_left_angle_(param.pid_front_left_angle),
+        pid_front_left_angle_(LinearPositionParam(param.pid_front_left_angle)),
         pid_front_left_omega_(param.pid_front_left_omega),
-        pid_front_right_angle_(param.pid_front_right_angle),
+        pid_front_right_angle_(LinearPositionParam(param.pid_front_right_angle)),
         pid_front_right_omega_(param.pid_front_right_omega),
         pid_back_angle_(param.pid_back_angle),
         pid_back_omega_(param.pid_back_omega),
@@ -213,6 +218,14 @@ class Lift
   LibXR::Event& GetEvent() { return lift_event_; }
 
  private:
+  static LibXR::PID<float>::Param LinearPositionParam(
+      LibXR::PID<float>::Param param)
+  {
+    // Treat the calibrated front travel as linear, including strokes longer than pi.
+    param.cycle = false;
+    return param;
+  }
+
   enum class Preset : uint8_t
   {
     NONE,
@@ -332,10 +345,19 @@ class Lift
     dt_ = (now - last_update_time_).ToSecondf();
     last_update_time_ = now;
 
-    // DM 已反馈输出轴角度；相对零点的行程须在 [-pi, pi) 内。
-    // DM reports output-shaft angles; travel relative to zero must stay in [-pi, pi).
-    abs_front_left_angle_ = front_left_feedback_.abs_angle - param_.front_left_zero;
-    abs_front_right_angle_ = front_right_feedback_.abs_angle - param_.front_right_zero;
+    // 零点设在行程起点且机械行程小于一圈时，相对单圈角可直接作为线性位置。
+    // With zero at the stroke origin and travel under one turn, relative angle is linear position.
+    front_angle_initialized_ =
+        front_left_feedback_.state == 1 && front_right_feedback_.state == 1 &&
+        std::isfinite(static_cast<float>(front_left_feedback_.abs_angle)) &&
+        std::isfinite(static_cast<float>(front_right_feedback_.abs_angle));
+    if (front_angle_initialized_)
+    {
+      abs_front_left_angle_ = LibXR::CycleValue<float>(
+          static_cast<float>(front_left_feedback_.abs_angle) - param_.front_left_zero);
+      abs_front_right_angle_ = LibXR::CycleValue<float>(
+          static_cast<float>(front_right_feedback_.abs_angle) - param_.front_right_zero);
+    }
 
     // RMMotor 解码过反馈后 state 才为 1；OK 不保证本周期收到新帧。
     // RMMotor sets state to 1 after decoding; OK does not guarantee a new frame.
@@ -494,26 +516,22 @@ class Lift
 
   void ControlFront()
   {
-    switch (front_preset_)
+    if (front_preset_ == Preset::NONE || !front_angle_initialized_)
     {
-      case Preset::DEPLOY:
-        target_front_left_angle_ = param_.front_left_deploy_angle;
-        target_front_right_angle_ = param_.front_right_deploy_angle;
-        break;
-      case Preset::RETRACT:
-        target_front_right_angle_ = param_.front_right_retract_angle;
-        target_front_left_angle_ = param_.front_left_retract_angle;
-        break;
-      case Preset::NONE:
-        front_left_torque_ = 0.0f;
-        front_right_torque_ = 0.0f;
-        return;
+      front_left_torque_ = 0.0f;
+      front_right_torque_ = 0.0f;
+      return;
     }
-
-    target_front_left_omega_ = pid_front_left_angle_.Calculate(
-        target_front_left_angle_, abs_front_left_angle_, dt_);
-    target_front_right_omega_ = pid_front_right_angle_.Calculate(
-        target_front_right_angle_, abs_front_right_angle_, dt_);
+    target_front_left_angle_ = front_preset_ == Preset::DEPLOY ? param_.front_left_deploy_angle : param_.front_left_retract_angle;
+    target_front_right_angle_ = front_preset_ == Preset::DEPLOY ? param_.front_right_deploy_angle : param_.front_right_retract_angle;
+    const float ld = (param_.front_left_deploy_direction < 0 ? -1.0f : 1.0f) * (front_preset_ == Preset::DEPLOY ? 1.0f : -1.0f);
+    const float rd = (param_.front_right_deploy_direction < 0 ? -1.0f : 1.0f) * (front_preset_ == Preset::DEPLOY ? 1.0f : -1.0f);
+    const float lr = ld * (target_front_left_angle_ - abs_front_left_angle_);
+    const float rr = rd * (target_front_right_angle_ - abs_front_right_angle_);
+    target_front_left_omega_ = lr > 0.0f ? pid_front_left_angle_.Calculate(target_front_left_angle_, abs_front_left_angle_, dt_) : 0.0f;
+    target_front_right_omega_ = rr > 0.0f ? pid_front_right_angle_.Calculate(target_front_right_angle_, abs_front_right_angle_, dt_) : 0.0f;
+    if (ld * target_front_left_omega_ < 0.0f) target_front_left_omega_ = 0.0f;
+    if (rd * target_front_right_omega_ < 0.0f) target_front_right_omega_ = 0.0f;
     front_left_torque_ = pid_front_left_omega_.Calculate(target_front_left_omega_,
                                                          front_left_feedback_.omega, dt_);
     front_right_torque_ = pid_front_right_omega_.Calculate(
@@ -632,9 +650,10 @@ class Lift
   float front_right_torque_ = 0.0f;  ///< 右前速度环力矩输出，N·m
   float back_output_ = 0.0f;  ///< 后轴输出
   float target_back_omega_ = 0.0f;  ///< 姿态环生成的后轴速度目标 / Rear speed target from attitude loop
-  // 前轴相对配置零点的输出轴角度，rad / Front output-shaft offsets in rad
+  // 前轴相对零点的单圈角，始终归一化在 [0, 2π) / Front modulo angles in [0, 2π)
   float abs_front_left_angle_ = 0.0f;
   float abs_front_right_angle_ = 0.0f;
+  bool front_angle_initialized_ = false;  ///< 前轴角度反馈已初始化 / Front angle feedback initialized
   // 后轴仅保留本次跟踪的相对位移，不作为调平或端点动作的位置门槛。
   // Rear travel is local to this tracking session, not a leveling or endpoint gate.
   float back_relative_angle_ = 0.0f;
