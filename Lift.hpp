@@ -653,6 +653,7 @@ class Lift
   // 前轴相对零点的单圈角，始终归一化在 [0, 2π) / Front modulo angles in [0, 2π)
   float abs_front_left_angle_ = 0.0f;
   float abs_front_right_angle_ = 0.0f;
+  bool front_angle_initialized_ = false;  ///< 前轴角度反馈已初始化 / Front angle feedback initialized
   // 后轴仅保留本次跟踪的相对位移，不作为调平或端点动作的位置门槛。
   // Rear travel is local to this tracking session, not a leveling or endpoint gate.
   float back_relative_angle_ = 0.0f;
