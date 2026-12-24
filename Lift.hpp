@@ -217,6 +217,10 @@ class Lift
   /// 获取事件对象，供 EventBinder 绑定 / Event object for EventBinder bindings
   LibXR::Event& GetEvent() { return lift_event_; }
 
+  // The bridge may retry on the next fresh snapshot if a request is pending.
+  // Success means accepted by this queue, not that the motion has finished.
+  bool TryRequest(LiftEvent event) { return EventHandler(event, true); }
+
  private:
   static LibXR::PID<float>::Param LinearPositionParam(
       LibXR::PID<float>::Param param)
@@ -255,18 +259,25 @@ class Lift
    *        Record requests in thread context; keep the latest per axis, with relax
    *        taking priority. Motor operations are deferred to the control thread.
    */
-  void EventHandler(LiftEvent event)
+  bool EventHandler(LiftEvent event, bool require_free = false)
   {
     LibXR::Mutex::LockGuard lock(event_mutex_);
     if (event == LiftEvent::SET_MODE_RELAX)
     {
       pending_events_ = {};
       pending_events_.relax = true;
-      return;
+      return true;
     }
     if (pending_events_.relax)
     {
-      return;
+      return false;
+    }
+    if (require_free &&
+        ((event == LiftEvent::SET_MODE_AUTOBALANCE && pending_events_.autobalance) ||
+         ((event == LiftEvent::FRONT_DEPLOY || event == LiftEvent::FRONT_RETRACT) &&
+          pending_events_.front != Preset::NONE)))
+    {
+      return false;
     }
 
     switch (event)
@@ -287,8 +298,9 @@ class Lift
         pending_events_.back = Preset::RETRACT;
         break;
       default:
-        break;
+        return false;
     }
+    return true;
   }
 
   /// 在控制线程分发模式与预设请求 / Dispatch mode and preset requests in the thread
