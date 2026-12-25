@@ -17,12 +17,12 @@ depends:
 
 #include "CMD.hpp"
 #include "Motor.hpp"
+#include "cycle_value.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
 #include "message.hpp"
 #include "mutex.hpp"
-#include "cycle_value.hpp"
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -38,16 +38,16 @@ enum class LiftEvent : uint8_t
   SET_MODE_AUTOBALANCE,  ///< 启用或重试后轴调平 / Enable or retry rear-axis leveling
   FRONT_DEPLOY,          ///< 前轴下拨到预设位置 / Deploy the front axis to its preset
   FRONT_RETRACT,         ///< 前轴收起到预设位置 / Retract the front axis to its preset
-  REAR_DEPLOY,   ///< 后轴向下降端点运动 / Move the rear    axis toward the lower stop
-  REAR_RETRACT,  ///< 后轴向收起端点运动 / Move the rear axis toward the upper stop
+  REAR_DEPLOY,          ///< 后轴向下降端点运动 / Move the rear axis toward the lower stop
+  REAR_RETRACT,         ///< 后轴收起 / Retract rear axis
+  SET_MODE_FRONT_ONLY,  ///< 前轴测试，后轴零电流 / Front test, rear current off
 };
 
 /**
  * @brief 两个前轴电机、一个后轴电机的事件驱动抬升控制框架。
  *        Event-driven lift scaffold with two front motors and one rear motor.
- * @note 已实现前轴位置/速度串级控制、后轴调平与受阻位置保持；输出限幅仍待实现。
- *       Front cascaded control, rear leveling and blocked-position hold are implemented;
- *       output limiting remains TODO.
+ * @note 两个前轴引用相同表示单前轴，只使用左轴配置。
+ *       Passing the same front motor twice selects a single axis with left settings.
  */
 class Lift
 {
@@ -56,6 +56,7 @@ class Lift
   {
     RELAX,        ///< 放松 / Relax
     AUTOBALANCE,  ///< 自动调平，允许独立升降动作 / Leveling with independent axis actions
+    FRONT_ONLY,   ///< 仅前轴，后轴放松 / Front only, rear relaxed
   };
 
   /**
@@ -68,7 +69,8 @@ class Lift
     uint32_t task_stack_depth;                      ///< 线程栈深 / Thread stack depth
     LibXR::PID<float>::Param pid_front_left_angle;  ///< 左前位置环 / Front-left position
     LibXR::PID<float>::Param pid_front_left_omega;  ///< 左前速度环 / Front-left speed
-    LibXR::PID<float>::Param pid_front_right_angle;  ///< 右前位置环 / Front-right position
+    LibXR::PID<float>::Param
+        pid_front_right_angle;  ///< 右前位置环 / Front-right position
     LibXR::PID<float>::Param pid_front_right_omega;  ///< 右前速度环 / Front-right speed
     LibXR::PID<float>::Param pid_back_angle;         ///< 后轴位置环 / Rear position loop
     LibXR::PID<float>::Param pid_back_omega;         ///< 后轴速度环 / Rear speed
@@ -85,12 +87,12 @@ class Lift
     float front_left_retract_angle;   ///< 左前收起预设 / Front-left retraction preset
     float front_right_deploy_angle;   ///< 右前下拨预设 / Front-right deployment preset
     float front_right_retract_angle;  ///< 右前收起预设 / Front-right retraction preset
-    int8_t front_left_deploy_direction;   ///< 左前下拨角速度方向，±1 / Front-left deploy direction, ±1
-    int8_t front_right_deploy_direction;  ///< 右前下拨角速度方向，±1 / Front-right deploy direction, ±1
-    bool reverse_flag;  ///< 后轴角度与 pitch 同向为 true / Rear angle follows pitch
-    float back_deploy_omega;  ///< 后轴下拨速度 / Rear deployment speed
-    float back_block_speed_threshold;  ///< 受阻低速阈值，rad/s；0 关闭检测 / Low speed threshold; 0 disables
-    float back_block_torque_threshold;  ///< 电机侧扭矩阈值，N·m；0 关闭检测 / Motor torque threshold; 0 disables
+    bool reverse_flag;        ///< 后轴角度与 pitch 同向为 true / Rear angle follows pitch
+    float back_deploy_omega;  ///< 有符号下拨速度 / Signed deploy speed (rad/s)
+    float back_block_speed_threshold;   ///< 受阻低速阈值，rad/s；0 关闭检测 / Low speed
+                                        ///< threshold; 0 disables
+    float back_block_torque_threshold;  ///< 电机侧扭矩阈值，N·m；0 关闭检测 / Motor
+                                        ///< torque threshold; 0 disables
 
     LibXR::Thread::Priority thread_priority;  ///< 线程优先级 / Thread priority
     const char* euler_topic_name;  ///< 底盘欧拉角 Topic / Chassis Euler angle Topic
@@ -125,8 +127,6 @@ class Lift
                              .front_left_retract_angle = 0.0f,
                              .front_right_deploy_angle = 0.0f,
                              .front_right_retract_angle = 0.0f,
-                             .front_left_deploy_direction = 1,
-                             .front_right_deploy_direction = 1,
                              .reverse_flag = false,
                              .back_deploy_omega = 0.0f,
                              .back_block_speed_threshold = 0.0f,
@@ -136,7 +136,8 @@ class Lift
                              .gyro_topic_name = "chassis_gyro"})
       : param_(param),
         front_left_motor_(&front_left_motor),
-        front_right_motor_(&front_right_motor),
+        front_right_motor_(&front_right_motor == &front_left_motor ? nullptr
+                                                                   : &front_right_motor),
         back_motor_(&back_motor),
         pid_front_left_angle_(LinearPositionParam(param.pid_front_left_angle)),
         pid_front_left_omega_(param.pid_front_left_omega),
@@ -157,6 +158,7 @@ class Lift
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::SET_MODE_RELAX), callback);
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::SET_MODE_AUTOBALANCE),
                          callback);
+    lift_event_.Register(static_cast<uint32_t>(LiftEvent::SET_MODE_FRONT_ONLY), callback);
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::FRONT_DEPLOY), callback);
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::FRONT_RETRACT), callback);
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::REAR_DEPLOY), callback);
@@ -198,6 +200,7 @@ class Lift
       if (euler_suber.Available())
       {
         lift->euler_ = euler_suber.GetData();
+        lift->euler_age_ = 0.0f;
         euler_suber.StartWaiting();
       }
       if (gyro_suber.Available())
@@ -222,8 +225,7 @@ class Lift
   bool TryRequest(LiftEvent event) { return EventHandler(event, true); }
 
  private:
-  static LibXR::PID<float>::Param LinearPositionParam(
-      LibXR::PID<float>::Param param)
+  static LibXR::PID<float>::Param LinearPositionParam(LibXR::PID<float>::Param param)
   {
     // Treat the calibrated front travel as linear, including strokes longer than pi.
     param.cycle = false;
@@ -237,6 +239,14 @@ class Lift
     RETRACT,  ///< 收起到预设位置 / Retract to preset
   };
 
+  enum class FrontState : uint8_t
+  {
+    IDLE,
+    ENABLING,
+    RUNNING,
+    RECOVERING,
+  };
+
   /// 后轴内部动作；受阻暂停另用标志表示 / Rear action; blocking is a separate flag
   enum class BackAction : uint8_t
   {
@@ -248,8 +258,8 @@ class Lift
 
   struct PendingEvents
   {
-    bool relax = false;
-    bool autobalance = false;
+    bool mode_requested = false;
+    Mode mode = Mode::RELAX;
     Preset front = Preset::NONE;
     Preset back = Preset::NONE;
   };
@@ -264,18 +274,21 @@ class Lift
     LibXR::Mutex::LockGuard lock(event_mutex_);
     if (event == LiftEvent::SET_MODE_RELAX)
     {
-      pending_events_ = {};
-      pending_events_.relax = true;
+      pending_events_ = {.mode_requested = true, .mode = Mode::RELAX};
       return true;
     }
-    if (pending_events_.relax)
+    if (pending_events_.mode_requested && pending_events_.mode == Mode::RELAX)
     {
       return false;
     }
+    // Let the bridge retry a busy slot. Events on different axes can share a tick.
     if (require_free &&
-        ((event == LiftEvent::SET_MODE_AUTOBALANCE && pending_events_.autobalance) ||
+        (((event == LiftEvent::SET_MODE_AUTOBALANCE ||
+           event == LiftEvent::SET_MODE_FRONT_ONLY) && pending_events_.mode_requested) ||
          ((event == LiftEvent::FRONT_DEPLOY || event == LiftEvent::FRONT_RETRACT) &&
-          pending_events_.front != Preset::NONE)))
+          pending_events_.front != Preset::NONE) ||
+         ((event == LiftEvent::REAR_DEPLOY || event == LiftEvent::REAR_RETRACT) &&
+          pending_events_.back != Preset::NONE)))
     {
       return false;
     }
@@ -283,7 +296,11 @@ class Lift
     switch (event)
     {
       case LiftEvent::SET_MODE_AUTOBALANCE:
-        pending_events_.autobalance = true;
+      case LiftEvent::SET_MODE_FRONT_ONLY:
+        pending_events_.mode_requested = true;
+        pending_events_.mode = event == LiftEvent::SET_MODE_FRONT_ONLY
+                                   ? Mode::FRONT_ONLY
+                                   : Mode::AUTOBALANCE;
         break;
       case LiftEvent::FRONT_DEPLOY:
         pending_events_.front = Preset::DEPLOY;
@@ -313,14 +330,14 @@ class Lift
       pending_events_ = {};
     }
 
-    if (events.relax)
+    // Discard requests through the tick that confirms recovery.
+    if (CheckFrontFault())
     {
-      SetMode(Mode::RELAX);
       return;
     }
-    if (events.autobalance)
+    if (events.mode_requested)
     {
-      SetMode(Mode::AUTOBALANCE);
+      SetMode(events.mode);
     }
     if (current_mode_ == Mode::RELAX)
     {
@@ -330,11 +347,66 @@ class Lift
     {
       SetFrontPreset(events.front);
     }
-    if (events.back != Preset::NONE)
+    if (current_mode_ == Mode::AUTOBALANCE && events.back != Preset::NONE)
     {
       // 同周期后轴端点请求优先于调平 / Rear endpoint requests override leveling here
-      SetBackPreset(events.back);
+      SetBackAction(events.back == Preset::DEPLOY ? BackAction::DEPLOY
+                                                  : BackAction::RETRACT);
     }
+  }
+
+  static bool UpdateFrontAxis(Motor& motor, Motor::Feedback& feedback, float zero,
+                              float retract, float deploy, float& angle)
+  {
+    const auto RESULT = motor.Update();
+    feedback = motor.GetFeedback();
+    const float RAW = feedback.abs_angle;
+    if (RESULT != LibXR::ErrorCode::OK || !std::isfinite(RAW) ||
+        !std::isfinite(feedback.omega))
+    {
+      return false;
+    }
+
+    // 取最靠近行程中点的等价角，跳变点在行程外。位置环仍使用线性误差。
+    // Wrap about mid-stroke, not zero or the moving target. Travel can exceed pi.
+    const float CENTER = (retract + deploy) * 0.5f;
+    angle = CENTER + (LibXR::CycleValue<float>(RAW - zero) - CENTER);
+    return std::isfinite(angle);
+  }
+
+  // 运行中失能视为故障。清错后必须确认所有前轴失能，再等待新的拨杆事件。
+  // Losing enable during motion is a fault. Require disabled feedback before rearming.
+  bool CheckFrontFault()
+  {
+    const bool VALID = front_left_valid_ && front_right_valid_;
+    if (front_state_ == FrontState::RECOVERING)
+    {
+      if (VALID && front_left_feedback_.state == 0 &&
+          (!front_right_motor_ || front_right_feedback_.state == 0))
+      {
+        front_state_ = FrontState::IDLE;
+      }
+      return true;
+    }
+
+    const bool FAULT = !VALID || front_left_feedback_.state > 1 ||
+                       (front_right_motor_ && front_right_feedback_.state > 1);
+    const bool LOST_ENABLE =
+        front_state_ == FrontState::RUNNING && !front_angle_initialized_;
+    const bool ENABLE_TIMEOUT =
+        front_state_ == FrontState::ENABLING &&
+        (last_update_time_ - enable_start_).ToMicrosecond() >= FRONT_ENABLE_TIMEOUT_US;
+    if (FAULT || LOST_ENABLE || ENABLE_TIMEOUT || dt_ >= 0.05f)
+    {
+      SetMode(Mode::RELAX);
+      front_state_ = FrontState::RECOVERING;
+      return true;
+    }
+    if (front_state_ == FrontState::ENABLING && front_angle_initialized_)
+    {
+      front_state_ = FrontState::RUNNING;
+    }
+    return false;
   }
 
   /**
@@ -346,31 +418,28 @@ class Lift
   {
     const float LAST_BACK_ANGLE = back_feedback_.abs_angle;
 
-    front_left_motor_->Update();
-    front_right_motor_->Update();
-    const auto BACK_UPDATE_RESULT = back_motor_->Update();
-    front_left_feedback_ = front_left_motor_->GetFeedback();
-    front_right_feedback_ = front_right_motor_->GetFeedback();
-    back_feedback_ = back_motor_->GetFeedback();
-
     auto now = LibXR::Timebase::GetMicroseconds();
     dt_ = (now - last_update_time_).ToSecondf();
     last_update_time_ = now;
+    euler_age_ += dt_;
 
-    // 零点设在行程起点且机械行程小于一圈时，相对单圈角可直接作为线性位置。
-    // With zero at the stroke origin and travel under one turn, relative angle is linear position.
-    front_angle_initialized_ =
-        front_left_feedback_.state == 1 && front_right_feedback_.state == 1 &&
-        std::isfinite(static_cast<float>(front_left_feedback_.abs_angle)) &&
-        std::isfinite(static_cast<float>(front_right_feedback_.abs_angle));
-    if (front_angle_initialized_)
+    front_left_valid_ =
+        UpdateFrontAxis(*front_left_motor_, front_left_feedback_, param_.front_left_zero,
+                        param_.front_left_retract_angle, param_.front_left_deploy_angle,
+                        abs_front_left_angle_);
+    if (front_right_motor_)
     {
-      abs_front_left_angle_ = LibXR::CycleValue<float>(
-          static_cast<float>(front_left_feedback_.abs_angle) - param_.front_left_zero);
-      abs_front_right_angle_ = LibXR::CycleValue<float>(
-          static_cast<float>(front_right_feedback_.abs_angle) - param_.front_right_zero);
+      front_right_valid_ =
+          UpdateFrontAxis(*front_right_motor_, front_right_feedback_,
+                          param_.front_right_zero, param_.front_right_retract_angle,
+                          param_.front_right_deploy_angle, abs_front_right_angle_);
     }
+    front_angle_initialized_ =
+        front_left_valid_ && front_left_feedback_.state == 1 &&
+        (!front_right_motor_ || (front_right_valid_ && front_right_feedback_.state == 1));
 
+    const auto BACK_UPDATE_RESULT = back_motor_->Update();
+    back_feedback_ = back_motor_->GetFeedback();
     // RMMotor 解码过反馈后 state 才为 1；OK 不保证本周期收到新帧。
     // RMMotor sets state to 1 after decoding; OK does not guarantee a new frame.
     if (BACK_UPDATE_RESULT != LibXR::ErrorCode::OK || back_feedback_.state != 1 ||
@@ -378,6 +447,7 @@ class Lift
         !std::isfinite(back_feedback_.omega))
     {
       back_angle_initialized_ = false;
+      blocked_condition_duration_ = 0.0f;
       return;
     }
 
@@ -401,51 +471,49 @@ class Lift
   void SetMode(Mode mode)
   {
     current_mode_ = mode;
-    back_blocked_ = false;
-    blocked_condition_duration_ = 0.0f;
     if (mode == Mode::RELAX)
     {
-      front_preset_ = Preset::NONE;
-      back_action_ = BackAction::IDLE;
-      ResetPID();
+      SetFrontPreset(Preset::NONE);
     }
-    else
-    {
-      // 同模式事件也重启后轴调平，保留前轴动作 / Retry rear leveling, keep front action
-      back_action_ = BackAction::AUTOBALANCE;
-      pid_balance_.Reset();
-      pid_back_angle_.Reset();
-      pid_back_omega_.Reset();
-    }
-    // TODO: 控制输出接入时增加平滑过渡。
+    // 切换测试档保留前轴动作，后轴重新开始 / Keep the front preset across active modes.
+    SetBackAction(mode == Mode::AUTOBALANCE ? BackAction::AUTOBALANCE : BackAction::IDLE);
   }
 
   void SetFrontPreset(Preset preset)
   {
     front_preset_ = preset;
+    target_front_left_angle_ = target_front_right_angle_ = 0.0f;
+    target_front_left_omega_ = target_front_right_omega_ = 0.0f;
+    front_left_torque_ = front_right_torque_ = 0.0f;
     pid_front_left_angle_.Reset();
     pid_front_left_omega_.Reset();
     pid_front_right_angle_.Reset();
     pid_front_right_omega_.Reset();
-    if (preset != Preset::NONE)
+    if (preset == Preset::NONE)
     {
-      front_left_motor_->Enable();
-      front_right_motor_->Enable();
+      front_state_ = FrontState::IDLE;
+    }
+    else if (front_angle_initialized_)
+    {
+      front_state_ = FrontState::RUNNING;
+    }
+    else if (front_state_ != FrontState::ENABLING)
+    {
+      front_state_ = FrontState::ENABLING;
+      enable_start_ = last_update_time_;
     }
   }
 
-  void SetBackPreset(Preset preset)
+  void SetBackAction(BackAction action)
   {
-    if (preset == Preset::NONE)
-    {
-      return;
-    }
-    back_action_ = preset == Preset::DEPLOY ? BackAction::DEPLOY : BackAction::RETRACT;
+    back_action_ = action;
     back_blocked_ = false;
+    blocked_condition_duration_ = 0.0f;
+    target_back_omega_ = 0.0f;
+    back_output_ = 0.0f;
     pid_balance_.Reset();
     pid_back_angle_.Reset();
     pid_back_omega_.Reset();
-    // TODO: 按指定方向限速、限流寻端点；不使用断电前的位置或自动恢复调平。
   }
 
   /// 受阻检测入口，不把受阻当作端点成功 / Block detection, not endpoint confirmation
@@ -462,8 +530,8 @@ class Lift
         back_action_ != BackAction::IDLE &&
         std::abs(target_back_omega_) > param_.back_block_speed_threshold;
     const bool LOW_SPEED = std::abs(back_omega_) < param_.back_block_speed_threshold;
-    const bool HIGH_TORQUE = std::abs(back_feedback_.torque) >
-                             param_.back_block_torque_threshold;
+    const bool HIGH_TORQUE =
+        std::abs(back_feedback_.torque) > param_.back_block_torque_threshold;
 
     // 时间滤波：连续满足受阻条件一定时长才判定为受阻
     // Time filtering: blocked only after conditions persist for duration threshold
@@ -508,132 +576,180 @@ class Lift
 
     ControlFront();
     ControlBack();
-    LimitOutput();
+  }
 
-    if (front_preset_ == Preset::NONE)
+  float FrontTorque(float angle, float omega, float target, float lower, float upper,
+                    LibXR::PID<float>& position_pid, LibXR::PID<float>& speed_pid,
+                    float& speed)
+  {
+    speed = 0.0f;
+    if (lower > upper || !std::isfinite(lower) || !std::isfinite(upper) ||
+        !std::isfinite(target))
     {
-      front_left_motor_->Relax();
-      front_right_motor_->Relax();
+      return 0.0f;
     }
-    else
+    // Equal limits retain the legacy unbounded configuration.
+    if (lower < upper)
     {
-      front_left_motor_->Control(
-          {.mode = Motor::ControlMode::MODE_TORQUE, .torque = front_left_torque_});
-      front_right_motor_->Control(
-          {.mode = Motor::ControlMode::MODE_TORQUE, .torque = front_right_torque_});
+      target = std::clamp(target, lower, upper);
     }
-    back_motor_->Control(
-        {.mode = Motor::ControlMode::MODE_CURRENT, .velocity = back_output_});
+    speed = position_pid.Calculate(target, angle, dt_);
+    const float TORQUE = speed_pid.Calculate(speed, omega, dt_);
+    // 限位外仍可向行程内运动，但速度环不能继续向外推。
+    if (lower < upper &&
+        ((angle <= lower && TORQUE < 0.0f) || (angle >= upper && TORQUE > 0.0f)))
+    {
+      speed_pid.Reset();
+      return 0.0f;
+    }
+    return std::isfinite(TORQUE) ? TORQUE : 0.0f;
   }
 
   void ControlFront()
   {
-    if (front_preset_ == Preset::NONE || !front_angle_initialized_)
+    target_front_left_omega_ = target_front_right_omega_ = 0.0f;
+    front_left_torque_ = front_right_torque_ = 0.0f;
+    if (front_preset_ == Preset::NONE)
     {
-      front_left_torque_ = 0.0f;
-      front_right_torque_ = 0.0f;
+      RelaxFront();
       return;
     }
-    target_front_left_angle_ = front_preset_ == Preset::DEPLOY ? param_.front_left_deploy_angle : param_.front_left_retract_angle;
-    target_front_right_angle_ = front_preset_ == Preset::DEPLOY ? param_.front_right_deploy_angle : param_.front_right_retract_angle;
-    const float ld = (param_.front_left_deploy_direction < 0 ? -1.0f : 1.0f) * (front_preset_ == Preset::DEPLOY ? 1.0f : -1.0f);
-    const float rd = (param_.front_right_deploy_direction < 0 ? -1.0f : 1.0f) * (front_preset_ == Preset::DEPLOY ? 1.0f : -1.0f);
-    const float lr = ld * (target_front_left_angle_ - abs_front_left_angle_);
-    const float rr = rd * (target_front_right_angle_ - abs_front_right_angle_);
-    target_front_left_omega_ = lr > 0.0f ? pid_front_left_angle_.Calculate(target_front_left_angle_, abs_front_left_angle_, dt_) : 0.0f;
-    target_front_right_omega_ = rr > 0.0f ? pid_front_right_angle_.Calculate(target_front_right_angle_, abs_front_right_angle_, dt_) : 0.0f;
-    if (ld * target_front_left_omega_ < 0.0f) target_front_left_omega_ = 0.0f;
-    if (rd * target_front_right_omega_ < 0.0f) target_front_right_omega_ = 0.0f;
-    front_left_torque_ = pid_front_left_omega_.Calculate(target_front_left_omega_,
-                                                         front_left_feedback_.omega, dt_);
-    front_right_torque_ = pid_front_right_omega_.Calculate(
-        target_front_right_omega_, front_right_feedback_.omega, dt_);
+    if (front_state_ == FrontState::RUNNING)
+    {
+      const bool DEPLOY = front_preset_ == Preset::DEPLOY;
+      target_front_left_angle_ =
+          DEPLOY ? param_.front_left_deploy_angle : param_.front_left_retract_angle;
+      front_left_torque_ = FrontTorque(
+          abs_front_left_angle_, front_left_feedback_.omega, target_front_left_angle_,
+          param_.front_left_min_angle, param_.front_left_max_angle, pid_front_left_angle_,
+          pid_front_left_omega_, target_front_left_omega_);
+      if (front_right_motor_)
+      {
+        target_front_right_angle_ =
+            DEPLOY ? param_.front_right_deploy_angle : param_.front_right_retract_angle;
+        front_right_torque_ =
+            FrontTorque(abs_front_right_angle_, front_right_feedback_.omega,
+                        target_front_right_angle_, param_.front_right_min_angle,
+                        param_.front_right_max_angle, pid_front_right_angle_,
+                        pid_front_right_omega_, target_front_right_omega_);
+      }
+    }
+    // During enable, keep an already-enabled peer at zero torque.
+    auto send = [](Motor& motor, const Motor::Feedback& feedback, float torque)
+    {
+      if (feedback.state == 0)
+      {
+        motor.Enable();
+      }
+      else
+      {
+        motor.Control({.mode = Motor::ControlMode::MODE_TORQUE, .torque = torque});
+      }
+    };
+    send(*front_left_motor_, front_left_feedback_, front_left_torque_);
+    if (front_right_motor_)
+    {
+      send(*front_right_motor_, front_right_feedback_, front_right_torque_);
+    }
   }
 
   void ControlBack()
   {
+    const bool STALE_PITCH =
+        back_action_ == BackAction::AUTOBALANCE &&
+        (euler_age_ > EULER_TIMEOUT_S || !std::isfinite(euler_.Pitch()));
+    if (back_action_ != BackAction::IDLE && (!back_angle_initialized_ || STALE_PITCH))
+    {
+      // 重连后相对角起点已变，禁止沿用旧保持位置或自动恢复运动。
+      // A new rear origin invalidates the old hold. Require a new request.
+      SetMode(Mode::FRONT_ONLY);
+    }
+    if (back_action_ == BackAction::IDLE)
+    {
+      back_motor_->Relax();
+      return;
+    }
     if (back_blocked_)
     {
       target_back_omega_ =
           pid_back_angle_.Calculate(back_hold_angle_, back_relative_angle_, dt_);
-      back_output_ = pid_back_omega_.Calculate(target_back_omega_, back_omega_, dt_);
-      return;
     }
-
-    switch (back_action_)
+    else if (back_action_ == BackAction::AUTOBALANCE)
     {
-      case BackAction::AUTOBALANCE:
-        AutoBalance();
-        back_output_ = pid_back_omega_.Calculate(target_back_omega_, back_omega_, dt_);
-        break;
-      case BackAction::DEPLOY:
-      case BackAction::RETRACT:
-        MoveBackToStop();
-        back_output_ = pid_back_omega_.Calculate(target_back_omega_, back_omega_, dt_);
-        break;
-      case BackAction::IDLE:
-        back_output_ = 0.0f;
-        break;
+      AutoBalance();
     }
+    else
+    {
+      target_back_omega_ = back_action_ == BackAction::DEPLOY ? param_.back_deploy_omega
+                                                              : -param_.back_deploy_omega;
+    }
+    back_output_ = pid_back_omega_.Calculate(target_back_omega_, back_omega_, dt_);
+    back_motor_->Control(
+        {.mode = Motor::ControlMode::MODE_CURRENT, .velocity = back_output_});
   }
 
   void AutoBalance()
   {
-    target_back_omega_ = pid_balance_.Calculate(0.0f,euler_.Pitch(), dt_);
-    target_back_omega_ = std::clamp(target_back_omega_, -param_.back_deploy_omega,
-                                  param_.back_deploy_omega);
-    if(!param_.reverse_flag)
+    float pitch = euler_.Pitch();
+    if (std::abs(pitch) <= BALANCE_PITCH_DEADBAND_RAD)
+    {
+      pitch = 0.0f;
+    }
+    else
+    {
+      // 线性死区：越过死区后按超出量调平，避免边界处输出跳变。
+      // Linear deadband: level by the amount beyond the band to avoid a step.
+      pitch -= std::copysign(BALANCE_PITCH_DEADBAND_RAD, pitch);
+    }
+    target_back_omega_ = pid_balance_.Calculate(0.0f, pitch, dt_);
+    const float SPEED_LIMIT = std::abs(param_.back_deploy_omega);
+    target_back_omega_ = std::clamp(target_back_omega_, -SPEED_LIMIT, SPEED_LIMIT);
+    if (!param_.reverse_flag)
     {
       target_back_omega_ = -target_back_omega_;
     }
   }
 
-  /// 后轴端点动作入口 / Rear endpoint-action entry
-  void MoveBackToStop()
+  void RelaxFront()
   {
-    switch(back_action_)
+    // Only the DM communication fault is eligible for automatic clearing.
+    const bool CLEAR_DUE =
+        front_state_ == FrontState::RECOVERING &&
+        (!clear_sent_ || (last_update_time_ - last_clear_time_).ToMicrosecond() >=
+                             FRONT_CLEAR_INTERVAL_US);
+    auto stop = [&](Motor& motor, const Motor::Feedback& feedback, bool valid)
     {
-      case BackAction::DEPLOY:
-        target_back_omega_ = param_.back_deploy_omega;
-        break;
-      case BackAction::RETRACT:
-        target_back_omega_ = -param_.back_deploy_omega;
-        break;
-      default:
-        target_back_omega_ = 0.0f;
-        break;
+      if (CLEAR_DUE && valid && feedback.state == DM_COMMUNICATION_FAULT)
+      {
+        motor.ClearError();
+        last_clear_time_ = last_update_time_;
+        clear_sent_ = true;
+      }
+      else
+      {
+        motor.Relax();
+      }
+    };
+    stop(*front_left_motor_, front_left_feedback_, front_left_valid_);
+    if (front_right_motor_)
+    {
+      stop(*front_right_motor_, front_right_feedback_, front_right_valid_);
     }
-
-
-    // TODO: DEPLOY/RETRACT 选择下降/收起方向，生成限速目标。
-    // 受阻只表明无法继续推进，不记录机械零点，不自动认定已到上下限。
-  }
-
-  /// 速度、电流及输出变化率限制 / Speed, current and output slew limits
-  void LimitOutput()
-  {
-    // TODO: 各轴限速、限流、平滑切换与积分抗饱和；重试不提高允许的输出。
-  }
-
-  void ResetPID()
-  {
-    pid_front_left_angle_.Reset();
-    pid_front_left_omega_.Reset();
-    pid_front_right_angle_.Reset();
-    pid_front_right_omega_.Reset();
-    pid_back_angle_.Reset();
-    pid_back_omega_.Reset();
-    pid_balance_.Reset();
   }
 
   void Relax()
   {
-    front_left_motor_->Relax();
-    front_right_motor_->Relax();
+    RelaxFront();
     back_motor_->Relax();
   }
 
+  static constexpr float EULER_TIMEOUT_S = 0.05f;
+  static constexpr uint8_t DM_COMMUNICATION_FAULT = 0x0D;
+  static constexpr uint32_t FRONT_ENABLE_TIMEOUT_US = 50000U;
+  static constexpr uint32_t FRONT_CLEAR_INTERVAL_US = 100000U;
   static constexpr float BACK_REDUCTION_RATIO = 3591.0f / 187.0f;  ///< M3508 P19
+  static constexpr float BALANCE_PITCH_DEADBAND_RAD =
+      1.0f * 3.14159265358979323846f / 180.0f;  ///< 调平 pitch 死区约 1°
 
   const Param param_;
   Motor* front_left_motor_;
@@ -652,20 +768,29 @@ class Lift
   Motor::Feedback front_right_feedback_{};
   Motor::Feedback back_feedback_{};
   LibXR::EulerAngle<float> euler_{};
+  float euler_age_ = EULER_TIMEOUT_S;
   Eigen::Matrix<float, 3, 1> gyro_data_ = Eigen::Matrix<float, 3, 1>::Zero();
   float back_hold_angle_ = 0.0f;  ///< 受阻时锁存的后轴相对角度
-  float target_front_left_angle_;
-  float target_front_right_angle_;
-  float target_front_left_omega_;
-  float target_front_right_omega_;
+  float target_front_left_angle_ = 0.0f;
+  float target_front_right_angle_ = 0.0f;
+  float target_front_left_omega_ = 0.0f;
+  float target_front_right_omega_ = 0.0f;
   float front_left_torque_ = 0.0f;   ///< 左前速度环力矩输出，N·m
   float front_right_torque_ = 0.0f;  ///< 右前速度环力矩输出，N·m
-  float back_output_ = 0.0f;  ///< 后轴输出
-  float target_back_omega_ = 0.0f;  ///< 姿态环生成的后轴速度目标 / Rear speed target from attitude loop
-  // 前轴相对零点的单圈角，始终归一化在 [0, 2π) / Front modulo angles in [0, 2π)
+  float back_output_ = 0.0f;         ///< 后轴输出
+  float target_back_omega_ =
+      0.0f;  ///< 姿态环生成的后轴速度目标 / Rear speed target from attitude loop
+  // 以预设中点为中心的单圈相对角，可略小于零 / Single-turn angles about mid-stroke.
   float abs_front_left_angle_ = 0.0f;
   float abs_front_right_angle_ = 0.0f;
-  bool front_angle_initialized_ = false;  ///< 前轴角度反馈已初始化 / Front angle feedback initialized
+  bool front_left_valid_ = false;
+  bool front_right_valid_ = true;  ///< No right motor in the single-axis configuration.
+  bool front_angle_initialized_ =
+      false;  ///< All configured front axes valid and enabled.
+  FrontState front_state_ = FrontState::IDLE;
+  LibXR::MicrosecondTimestamp enable_start_ = 0;
+  LibXR::MicrosecondTimestamp last_clear_time_ = 0;
+  bool clear_sent_ = false;
   // 后轴仅保留本次跟踪的相对位移，不作为调平或端点动作的位置门槛。
   // Rear travel is local to this tracking session, not a leveling or endpoint gate.
   float back_relative_angle_ = 0.0f;
@@ -680,7 +805,8 @@ class Lift
   Preset front_preset_ = Preset::NONE;
   BackAction back_action_ = BackAction::IDLE;
   bool back_blocked_ = false;  ///< 后轴受阻位置保持 / Rear blocked-position hold
-  float blocked_condition_duration_ = 0.0f;  ///< 受阻条件持续时间累加器 / Blocked condition duration accumulator
+  float blocked_condition_duration_ =
+      0.0f;  ///< 受阻条件持续时间累加器 / Blocked condition duration accumulator
   PendingEvents pending_events_{};
   LibXR::Mutex event_mutex_;
   LibXR::Event lift_event_;

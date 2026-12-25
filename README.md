@@ -1,18 +1,33 @@
 # Lift
 
-底盘抬升机构控制模块，管理两个前轴电机和一个后轴电机。模块通过 `CMD`、统一
+底盘抬升机构控制模块，管理一至两个前轴电机和一个后轴电机。模块通过 `CMD`、统一
 `Motor` 接口、姿态 Topic 与 `EventBinder` 接入；不要求新增 CMD 命令或 Topic。
 
-Chassis lift controller for two front motors and one rear motor. It uses the `CMD` and
+Chassis lift controller for one or two front motors and one rear motor. It uses the `CMD` and
 `Motor` interfaces, chassis attitude Topics and `EventBinder`; no new CMD command or Topic
 is required.
 
+## MC02 双板接入 / MC02 integration
+
+MC02 通过 `ControlBridgeReceiver` 调用 `TryRequest()`。同一槽位有未处理的请求时，
+桥接模块在后续快照重试，放松请求优先。返回成功只表示入队，故障期间的事件仍会丢弃。
+当前双板配置从 C 板接收模式和动作，两台前轴均需有效反馈。下文的单前轴拨杆示例
+仅适用于 C 板独立测试配置。
+
+MC02 receives modes and actions through `ControlBridgeReceiver`. `TryRequest()` lets the
+bridge retry busy slots, with relax taking priority. Success confirms queue acceptance.
+Fault handling can still discard queued events. Both front motors must report valid
+feedback. The standalone C-board switch examples below apply only to the bench setup.
+
 ## 已实现功能 / Implemented Behavior
 
-- `RELAX` 清除前后轴动作、复位 PID，并对三个电机调用 `Relax()`。
-- `AUTOBALANCE` 用 IMU pitch 误差生成后轴速度目标，再经后轴速度环输出；左右前轴
-  可独立接收 `DEPLOY`、`RETRACT` 预设，并通过各自的位置环和速度环控制。
-- 后轴 `REAR_DEPLOY` / `REAR_RETRACT` 按配置速度向相应机械方向运动。代码不使用后轴
+- `RELAX` 清除动作并复位 PID。正常放松时，每周期对每台电机调用一次 `Relax()`。
+- `FRONT_ONLY` 允许前轴展开和收回，后轴持续零电流，忽略后轴动作请求。
+- `AUTOBALANCE` 在前轴控制基础上增加后轴 pitch 调平，保留 ±1° 线性死区。
+  两个活动模式之间切换时保留前轴请求。后轴反馈无效或调平时姿态超过 50 ms
+  未更新，退回 `FRONT_ONLY`，需要重新请求调平。
+- 后轴 `REAR_DEPLOY` 使用带符号的 `back_deploy_omega`（输出轴 rad/s），`REAR_RETRACT`
+  取相反数。自动调平使用其绝对值限速。代码不使用后轴
   绝对位置或机械零点判断端点是否到达。
 - 后轴受阻检测仅在速度和扭矩阈值均大于零时启用。运动请求期间，若输出轴速度低于
   配置阈值且电机扭矩超过配置阈值持续 50 ms，模块锁存当时的后轴相对角度，并用位置
@@ -20,12 +35,14 @@ is required.
 - 再次请求 `AUTOBALANCE` 或后轴端点动作会清除受阻状态并重试；`CMD` 上线与失控事件
   都会请求 `RELAX`。
 
-- `RELAX` clears both axes' actions, resets the PIDs and calls `Relax()` on all three motors.
-- `AUTOBALANCE` turns IMU pitch error into a rear speed target, then uses the rear speed
-  loop to produce the motor command. Each front motor can independently receive a `DEPLOY`
-  or `RETRACT` preset and is controlled by its position and speed loops.
-- Rear `REAR_DEPLOY` and `REAR_RETRACT` move toward the corresponding mechanical direction
-  at the configured speed. Rear absolute position and a mechanical zero are not used to
+- `RELAX` clears actions and resets the PIDs. Normally each motor receives one relax command per tick.
+- `FRONT_ONLY` allows front presets and keeps rear current at zero, ignoring rear requests.
+- `AUTOBALANCE` adds rear leveling with a ±1° pitch deadband. Switching active modes
+  preserves the front preset. Invalid rear feedback or pitch older than 50 ms during
+  leveling returns the controller to `FRONT_ONLY`. Resume with a new leveling request.
+- `REAR_DEPLOY` uses the signed output speed `back_deploy_omega` in rad/s. `REAR_RETRACT`
+  uses the opposite sign. Leveling uses the magnitude as its speed limit. The controller
+  does not use rear absolute position or a mechanical zero to
   determine whether an endpoint has been reached.
 - Rear blockage detection is enabled only when both speed and torque thresholds are
   positive. During a motion request, output-shaft speed below the configured threshold and
@@ -34,34 +51,43 @@ is required.
 - A new `AUTOBALANCE` or rear endpoint request clears the blocked state and retries. Both
   `CMD` link-start and link-loss events request `RELAX`.
 
+## 前轴故障恢复 / Front Motor Recovery
+
+- 前轴反馈无效、故障码大于 1、运行中失能、使能等待达到 50 ms 或控制周期达到
+  50 ms 时，前后轴一起进入 `RELAX`，取消原动作。`front_state_` 进入 `RECOVERING`。
+- 仅对反馈有效且状态为 `0xD` 的达妙电机自动清错，间隔至少 100 ms。清错帧替代
+  当拍的失能帧。其他故障需先排查处理。所有在用前轴均反馈 `state == 0` 后回到
+  `IDLE`。故障期间及确认恢复当拍的请求全部丢弃。
+- 在 `hero_lift_test.yaml` 下，恢复后左拨杆从上拨到中位选择仅前轴，右拨杆从中位
+  拨上展开、拨下收回。左下会启动后轴调平。前轴收到新动作后才请求使能
+  （`ENABLING`），全部在用前轴均反馈 1 后才进入 `RUNNING` 并输出力矩。
+
+- Invalid front feedback, a state above 1, unexpected disable, a 50 ms enable timeout,
+  or a control gap of 50 ms cancels both axes and enters `RELAX` and `RECOVERING`.
+- A valid DM state of `0xD` permits a clear command in place of disable at most once
+  per 100 ms. Investigate other faults separately. All connected front motors must
+  report disabled (0) to enter `IDLE`. Requests through that tick are discarded.
+- With the bench configuration, move the left switch from top to middle for front
+  only, then move the right switch from middle to top to deploy or bottom to retract.
+  Left bottom starts rear leveling. A new front request starts enabling. Torque
+  control starts only when all connected front motors report enabled (1).
+
 ## 已知未完成项 / Known Limitations
 
-- `LimitOutput()` 目前为空，不会对各轴组合输出再做轴级限速、限流或变化率限制。各 PID
-  的 `out_limit` 可独立配置，但本模块不会为它们填入机器人专用限值。前轴配置中的
-  `*_min_angle` / `*_max_angle` 尚未生效。
-- 后轴端点动作没有位置到位判断或硬挡块确认。如果受阻阈值未配置，动作不会因受阻检测
-  自动停止；即使配置阈值，受阻也无法区分机械端点与其他卡阻。
-- 当前没有统一的反馈失效输出门控：后轴反馈更新无效时会清除累计初始化标志，但控制
-  循环仍会继续，可能使用上次反馈值计算输出。
-- `gyro_topic_name` 被订阅，但当前控制逻辑不使用角速度反馈。
-- PID 参数、输出上限、正反方向及机构动作仍需在目标机器人上配置和验证。该模块尚未
-  接入本地机器人配置，也未完成实车验证。
+- PID 的 `out_limit` 为零表示不限幅。前轴位置环限制目标角速度，速度环限制力矩。
+  后轴速度环输出为归一化电流。模块不限制输出变化率，需按机构设置并实测。
+- DM4340 首帧前或连续 50 ms 未取到新帧时，驱动返回 `NO_RESPONSE`。此时
+  `front_left_feedback_.state` 可能仍是上次的值，调试时同时看 `front_left_valid_`。
+- 后轴没有绝对端点判据。受阻阈值任一为零会关闭检测，持续调平可能一直顶住限位。
+- 订阅了 `gyro_topic_name`，当前控制律只使用姿态中的 pitch。
 
-- `LimitOutput()` is empty, so no additional axis-level speed, current or slew-rate limits
-  are applied. Each PID can clamp its output through `out_limit`, but this module does not
-  provide robot-specific values. The front `*_min_angle` and `*_max_angle` parameters are
-  not active.
-- Rear endpoint actions have no position-based completion or hard-stop confirmation. If
-  blockage thresholds are not configured, blockage detection will not stop the action; even
-  when enabled, it cannot distinguish a mechanical endpoint from another obstruction.
-- There is no general output gate for invalid feedback. An invalid rear feedback update
-  clears the relative-angle initialization flag, but the control loop continues and may
-  calculate output using the previous feedback values.
-- `gyro_topic_name` is subscribed, but angular-rate feedback is not currently used by the
-  control logic.
-- PID parameters, output limits, direction and mechanism behavior must be configured and
-  validated on the target robot. This module is not yet integrated into the local robot
-  configuration and has not been validated on hardware.
+- A zero PID output limit disables clamping. Front loops limit speed and torque,
+  respectively. Rear speed control outputs normalized current. There is no slew limiter.
+- DM4340 reports `NO_RESPONSE` before the first frame or after 50 ms without a new frame.
+  Check `front_left_valid_` alongside the cached `front_left_feedback_.state`.
+- Rear motion has no absolute end-stop detection. Either zero threshold disables blockage
+  detection. Leveling can keep driving into a stop.
+- The gyro topic is subscribed but the controller uses only pitch from the attitude topic.
 
 ## 事件与线程 / Events and Thread
 
@@ -72,6 +98,7 @@ is required.
 | 事件 / Event | 行为 / Behavior |
 | --- | --- |
 | `SET_MODE_RELAX` | 放松全部电机 / Relax all motors |
+| `SET_MODE_FRONT_ONLY` | 仅前轴，后轴零电流 / Front only, rear current off |
 | `SET_MODE_AUTOBALANCE` | 启用或重试后轴调平 / Enable or retry rear leveling |
 | `FRONT_DEPLOY` | 左右前轴分别到下拨预设 / Move each front axis to its deploy preset |
 | `FRONT_RETRACT` | 左右前轴分别到收起预设 / Move each front axis to its retract preset |
@@ -99,14 +126,25 @@ Lift(CMD& cmd, Motor& front_left_motor, Motor& front_right_motor,
      Motor& back_motor, const Param& param);
 ```
 
-前轴角度和角速度单位分别为 rad、rad/s。将配置零点设为行程起点后，前轴相对角归一化到 [0, 2π)，可直接作为线性位置；机械行程需小于一圈，预设角按该零点配置。每侧下拨方向由 `front_*_deploy_direction` 配置（+1 或 -1），收起方向相反；位置环到达目标或出现反向速度需求时停止。后轴参数包括调平 PID、速度 PID、方向标志、运动速度以及可选受阻阈值。姿态与角速度 Topic 名称可配置，默认分别为 `chassis_euler` 和 `chassis_gyro`。
+单前轴测试时，给两个前轴参数传入同一个电机引用。模块只使用左轴配置，每周期只读写一次。
+前轴角度单位为 rad，速度单位为 rad/s。设收起与展开预设中点为 `c`，相对角取
+`c + wrapToPi(raw - zero - c)`。实际行程和两端余量都必须落在 `[c - π, c + π)` 内。
+预设为 0.05 和 3.72 时，有效区间约为 [−1.257, 5.027)，因此 −0.01 和 3.72 能同时表示。
+展开和收起只选择目标角度。位置环根据线性误差生成目标角速度，速度环输出力矩，
+越过目标后可反向修正。软下限小于上限时会夹紧目标，并在限位处禁止向外的力矩。
+上下限相等表示未启用软限位，顺序颠倒时该轴输出零力矩。
 
-Front angles and angular speeds use rad and rad/s. Set each configured zero at the stroke origin; the zero-relative angle is normalized to [0, 2π) and used directly as linear position. Mechanical travel must stay below one turn, and presets use that zero. Configure each deploy sign with `front_*_deploy_direction` (+1 or -1); retract uses the opposite sign. The position loop stops at the target and suppresses commands in the opposite direction. Rear parameters include leveling and speed PIDs, direction, motion speed and optional blockage thresholds. Attitude and gyro Topic names default to `chassis_euler` and `chassis_gyro`.
+For a single front motor, pass the same reference twice. Only the left settings are used.
+Front angles use rad and speeds use rad/s. The stroke and end margins must fit within
+half a turn of the preset midpoint. Deploy and retract select only the angle target.
+The linear position loop sets speed and the speed loop sets torque, allowing correction
+after overshoot. Ordered limits clamp the target and block outward torque at the limits. Equal
+limits disable the guards. Reversed limits result in zero torque.
 
-创建顺序应为 `CMD`、三个电机、姿态 Topic 发布者、`Lift`，再创建 `EventBinder`。
+创建顺序应为 `CMD`、电机、姿态 Topic 发布者、`Lift`，再创建 `EventBinder`。
 在 EventBinder 的模块列表中加入 `{"lift", lift}` 后，绑定形式例如：
 
-Construct `CMD`, the three motors and attitude Topic publishers before `Lift`, then create
+Construct `CMD`, the motors and attitude Topic publishers before `Lift`, then create
 `EventBinder`. Add `{"lift", lift}` to its module list; a binding has this form:
 
 ```cpp
@@ -124,10 +162,10 @@ front DM4340 motors, a rear RM3508 P19 with C620, and a chassis IMU.
 
 ## 反馈坐标 / Feedback Coordinates
 
-- 前轴单圈相对角为 DM 输出轴角减配置零点后归一化到 [0, 2π)，不再次除以 DM 内部减速比。零点应设在行程起点，机械行程须小于一圈；位置环直接使用该相对角作为线性位置。
+- 前轴使用 DM 输出轴角减配置零点，围绕行程中点展开，不再除以 DM 内部减速比。
 - 后轴用 RM 转子反馈的角度差累计相对位移，再除以 P19 减速比 `3591 / 187`。首次有效反馈建立本次跟踪起点，不代表机械最低位；重新初始化后累计值从零开始。
 - 后轴跨圈累计假设相邻有效采样间转子位移小于半圈；该相对位置只供本次跟踪和受阻保持，不代表机械绝对位置，也不作为端点判据。
 
-- Front angle is the DM output-shaft angle minus its configured zero, normalized to [0, 2π); do not divide by the DM's internal reduction again. Set zero at the stroke origin and keep mechanical travel below one turn. The position loop uses this relative angle directly as linear position.
+- Use the DM shaft angle relative to zero, wrapped about mid-stroke. Do not divide by the internal reduction again.
 - Rear relative travel accumulates RM rotor-angle deltas and divides by the P19 ratio `3591 / 187`. The first valid feedback seeds the tracking origin; it does not indicate the mechanical lower stop, and reinitialization starts the count at zero.
 - Rear unwrapping assumes less than half a rotor turn between valid samples. The relative angle is only for the current tracking session and blocked-position hold, not absolute mechanical position or an endpoint criterion.
