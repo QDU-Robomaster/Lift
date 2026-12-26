@@ -29,9 +29,13 @@ feedback. The standalone C-board switch examples below apply only to the bench s
 - 后轴 `REAR_DEPLOY` 使用带符号的 `back_deploy_omega`（输出轴 rad/s），`REAR_RETRACT`
   取相反数。自动调平使用其绝对值限速。代码不使用后轴
   绝对位置或机械零点判断端点是否到达。
-- 后轴受阻检测仅在速度和扭矩阈值均大于零时启用。运动请求期间，若输出轴速度低于
-  配置阈值且电机扭矩超过配置阈值持续 50 ms，模块锁存当时的后轴相对角度，并用位置
-  环和速度环保持该位置。受阻只表示运动受阻，不代表已确认到达机械硬挡块。
+- 后轴受阻检测要求速度、扭矩阈值均为正。同方向的请求速度幅值超过速度阈值、实测
+  输出轴速度幅值低于该阈值、电机扭矩幅值超过扭矩阈值，连续 50 ms 后锁存方向和
+  当前位置。换向或任一条件不满足时清空计时。受阻不能证明到达了机械端点。
+- 调平受阻后继续计算姿态环。请求同向或幅值未超过速度阈值时保持位置。反向请求
+  超过速度阈值时，当拍解除保持并恢复调平。手动伸腿和收腿受阻后等待新指令。
+- 调试时对比 `requested_back_omega_`（原始运动请求）和 `target_back_omega_`（速度环
+  实际目标）。`back_blocked_` 为真时，`back_direction_` 记录受阻方向。
 - 再次请求 `AUTOBALANCE` 或后轴端点动作会清除受阻状态并重试；`CMD` 上线与失控事件
   都会请求 `RELAX`。
 
@@ -44,10 +48,14 @@ feedback. The standalone C-board switch examples below apply only to the bench s
   uses the opposite sign. Leveling uses the magnitude as its speed limit. The controller
   does not use rear absolute position or a mechanical zero to
   determine whether an endpoint has been reached.
-- Rear blockage detection is enabled only when both speed and torque thresholds are
-  positive. During a motion request, output-shaft speed below the configured threshold and
-  motor torque above its threshold for 50 ms latch the current relative rear angle. Position
-  and speed loops then hold that angle. A blockage is not confirmation of a hard stop.
+- Both thresholds must be positive. Hold the current position after 50 ms of continuous
+  demand in one direction above the speed threshold, measured speed below it and motor
+  torque above its threshold. Comparisons use magnitudes. Reversal or a break in any
+  condition resets the timer. A blockage cannot confirm arrival at a mechanical stop.
+- Leveling keeps computing pitch demand while holding. Only an opposite request above
+  the speed threshold releases the hold automatically. Manual endpoints wait for a command.
+- Compare `requested_back_omega_` with the speed loop target `target_back_omega_`.
+  While `back_blocked_` is true, `back_direction_` identifies the blocked direction.
 - A new `AUTOBALANCE` or rear endpoint request clears the blocked state and retries. Both
   `CMD` link-start and link-loss events request `RELAX`.
 
@@ -105,18 +113,19 @@ feedback. The standalone C-board switch examples below apply only to the bench s
 | `REAR_DEPLOY` | 后轴向配置的下拨方向运动 / Move rear axis in deploy direction |
 | `REAR_RETRACT` | 后轴向配置的收起方向运动 / Move rear axis in retract direction |
 
-事件回调只缓存请求，控制线程每 2 ms 读取反馈、处理请求、检查受阻状态并执行控制。
+事件回调只缓存请求，控制线程每 2 ms 读取反馈、处理请求并执行控制。
 同一轴保留最新请求；`RELAX` 优先；同周期后轴端点请求优先于调平请求。
 
 Callbacks only cache requests. Every 2 ms, the control thread updates feedback, processes
-requests, checks rear blockage and runs the controllers. The latest request is kept per
+requests and runs the controllers. The latest request is kept per
 axis; `RELAX` has priority, and a rear endpoint request overrides leveling in the same
 cycle.
 
 ```text
 姿态 Topic + 电机反馈 / attitude Topic + motor feedback
        ↓
-Update → ProcessEvents → CheckBlocked → Control
+Update → ProcessEvents → Control
+                           └─ ControlBack → Motion request → CheckBlocked → Hold or track
 ```
 
 ## 构造与参数 / Construction and Parameters

@@ -211,7 +211,6 @@ class Lift
 
       lift->Update();
       lift->ProcessEvents();
-      lift->CheckBlocked();
       lift->Control();
       LibXR::Thread::SleepUntil(last_wakeup, 2);
     }
@@ -507,63 +506,73 @@ class Lift
   void SetBackAction(BackAction action)
   {
     back_action_ = action;
-    back_blocked_ = false;
-    blocked_condition_duration_ = 0.0f;
+    back_direction_ = Preset::NONE;
+    requested_back_omega_ = 0.0f;
     target_back_omega_ = 0.0f;
     back_output_ = 0.0f;
     pid_balance_.Reset();
+    SetBackHold(false);
+  }
+
+  void SetBackHold(bool hold)
+  {
+    back_blocked_ = hold;
+    if (hold) back_hold_angle_ = back_relative_angle_;
+    blocked_condition_duration_ = 0.0f;
     pid_back_angle_.Reset();
     pid_back_omega_.Reset();
   }
 
-  /// 受阻检测入口，不把受阻当作端点成功 / Block detection, not endpoint confirmation
-  void CheckBlocked()
+  /// 用本周期的运动请求判向，位置保持的修正速度不参与判定。
+  /// Use the current motion request, never the position-hold correction.
+  void CheckBlocked(float requested_omega)
   {
-    if (back_blocked_ || !back_angle_initialized_ ||
-        param_.back_block_speed_threshold <= 0.0f ||
-        param_.back_block_torque_threshold <= 0.0f)
+    const float SPEED_THRESHOLD = param_.back_block_speed_threshold;
+    if (SPEED_THRESHOLD <= 0.0f || param_.back_block_torque_threshold <= 0.0f)
     {
       return;
     }
 
-    const bool MOTION_REQUESTED =
-        back_action_ != BackAction::IDLE &&
-        std::abs(target_back_omega_) > param_.back_block_speed_threshold;
-    const bool LOW_SPEED = std::abs(back_omega_) < param_.back_block_speed_threshold;
+    Preset direction = Preset::NONE;
+    if (std::abs(requested_omega) > SPEED_THRESHOLD)
+    {
+      direction = (requested_omega > 0.0f) == (param_.back_deploy_omega > 0.0f)
+                      ? Preset::DEPLOY
+                      : Preset::RETRACT;
+    }
+
+    if (back_blocked_)
+    {
+      // 只有调平反向才能自动解除保持，手动端点动作等待新指令。
+      // Only an opposite leveling request can release a hold automatically.
+      if (back_action_ != BackAction::AUTOBALANCE || direction == Preset::NONE ||
+          direction == back_direction_)
+      {
+        return;
+      }
+      SetBackHold(false);
+    }
+
+    // 换向当拍的 dt 属于上一方向。Start timing after the direction change.
+    if (direction != back_direction_)
+    {
+      back_direction_ = direction;
+      blocked_condition_duration_ = 0.0f;
+      return;
+    }
+
+    const bool LOW_SPEED = std::abs(back_omega_) < SPEED_THRESHOLD;
     const bool HIGH_TORQUE =
         std::abs(back_feedback_.torque) > param_.back_block_torque_threshold;
-
-    // 时间滤波：连续满足受阻条件一定时长才判定为受阻
-    // Time filtering: blocked only after conditions persist for duration threshold
-    if (MOTION_REQUESTED && LOW_SPEED && HIGH_TORQUE)
+    if (direction == Preset::NONE || !LOW_SPEED || !HIGH_TORQUE)
     {
-      blocked_condition_duration_ += dt_;
-      constexpr float BLOCK_CONFIRM_DURATION = 0.05f;  // 50ms
-      if (blocked_condition_duration_ >= BLOCK_CONFIRM_DURATION)
-      {
-        LatchBackBlocked();
-        blocked_condition_duration_ = 0.0f;
-      }
-    }
-    else
-    {
-      // 条件不满足时重置计时器 / Reset timer when conditions not met
       blocked_condition_duration_ = 0.0f;
-    }
-  }
-
-  /// 受阻确认时锁存当前后轴位置 / Latch current rear position when blocked
-  void LatchBackBlocked()
-  {
-    if (back_blocked_ || !back_angle_initialized_)
-    {
       return;
     }
 
-    back_hold_angle_ = back_relative_angle_;
-    pid_back_angle_.Reset();
-    pid_back_omega_.Reset();
-    back_blocked_ = true;
+    constexpr float BLOCK_CONFIRM_DURATION = 0.05f;
+    blocked_condition_duration_ += dt_;
+    if (blocked_condition_duration_ >= BLOCK_CONFIRM_DURATION) SetBackHold(true);
   }
 
   void Control()
@@ -669,26 +678,34 @@ class Lift
       back_motor_->Relax();
       return;
     }
-    if (back_blocked_)
+    if (back_action_ == BackAction::AUTOBALANCE)
     {
-      target_back_omega_ =
-          pid_back_angle_.Calculate(back_hold_angle_, back_relative_angle_, dt_);
-    }
-    else if (back_action_ == BackAction::AUTOBALANCE)
-    {
-      AutoBalance();
+      requested_back_omega_ = AutoBalance();
     }
     else
     {
-      target_back_omega_ = back_action_ == BackAction::DEPLOY ? param_.back_deploy_omega
-                                                              : -param_.back_deploy_omega;
+      requested_back_omega_ = back_action_ == BackAction::DEPLOY
+                                  ? param_.back_deploy_omega
+                                  : -param_.back_deploy_omega;
+    }
+
+    CheckBlocked(requested_back_omega_);
+    if (back_blocked_)
+    {
+      pid_balance_.SetIntegralError(0.0f);
+      target_back_omega_ =
+          pid_back_angle_.Calculate(back_hold_angle_, back_relative_angle_, dt_);
+    }
+    else
+    {
+      target_back_omega_ = requested_back_omega_;
     }
     back_output_ = pid_back_omega_.Calculate(target_back_omega_, back_omega_, dt_);
     back_motor_->Control(
         {.mode = Motor::ControlMode::MODE_CURRENT, .velocity = back_output_});
   }
 
-  void AutoBalance()
+  float AutoBalance()
   {
     float pitch = euler_.Pitch();
     if (std::abs(pitch) <= BALANCE_PITCH_DEADBAND_RAD)
@@ -701,13 +718,10 @@ class Lift
       // Linear deadband: level by the amount beyond the band to avoid a step.
       pitch -= std::copysign(BALANCE_PITCH_DEADBAND_RAD, pitch);
     }
-    target_back_omega_ = pid_balance_.Calculate(0.0f, pitch, dt_);
     const float SPEED_LIMIT = std::abs(param_.back_deploy_omega);
-    target_back_omega_ = std::clamp(target_back_omega_, -SPEED_LIMIT, SPEED_LIMIT);
-    if (!param_.reverse_flag)
-    {
-      target_back_omega_ = -target_back_omega_;
-    }
+    const float OMEGA =
+        std::clamp(pid_balance_.Calculate(0.0f, pitch, dt_), -SPEED_LIMIT, SPEED_LIMIT);
+    return param_.reverse_flag ? OMEGA : -OMEGA;
   }
 
   void RelaxFront()
@@ -778,8 +792,8 @@ class Lift
   float front_left_torque_ = 0.0f;   ///< 左前速度环力矩输出，N·m
   float front_right_torque_ = 0.0f;  ///< 右前速度环力矩输出，N·m
   float back_output_ = 0.0f;         ///< 后轴输出
-  float target_back_omega_ =
-      0.0f;  ///< 姿态环生成的后轴速度目标 / Rear speed target from attitude loop
+  float requested_back_omega_ = 0.0f;  ///< 调平或端点请求 / Requested rear speed
+  float target_back_omega_ = 0.0f;     ///< 速度环实际目标 / Applied rear speed target
   // 以预设中点为中心的单圈相对角，可略小于零 / Single-turn angles about mid-stroke.
   float abs_front_left_angle_ = 0.0f;
   float abs_front_right_angle_ = 0.0f;
@@ -804,6 +818,7 @@ class Lift
   Mode current_mode_ = Mode::RELAX;
   Preset front_preset_ = Preset::NONE;
   BackAction back_action_ = BackAction::IDLE;
+  Preset back_direction_ = Preset::NONE;  ///< 正在检测或已锁存的方向 / Tracked direction
   bool back_blocked_ = false;  ///< 后轴受阻位置保持 / Rear blocked-position hold
   float blocked_condition_duration_ =
       0.0f;  ///< 受阻条件持续时间累加器 / Blocked condition duration accumulator
