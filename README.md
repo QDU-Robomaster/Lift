@@ -19,6 +19,42 @@ bridge retry busy slots, with relax taking priority. Success confirms queue acce
 Fault handling can still discard queued events. Both front motors must report valid
 feedback. The standalone C-board switch examples below apply only to the bench setup.
 
+## MC02 上台阶试验 / MC02 step climb
+
+双前爪版本在 `Lift::Param` 末尾增加 `climb`。使用 XRobot 显式配置时可填
+`climb: '{.enabled = false}'`。双板协议使用 `EventId::LIFT_START_CLIMB` 经
+`ControlBridgeReceiver` 调用 `lift.TryRequest(LiftEvent::START_CLIMB)`；C 板当前把
+DR16 左下档绑定到该动作。先拨左中启用调平，再拨左下，拨回左中取消并恢复调平。仅允许在操作手模式、底盘独立或跟随、后腿调平模式、
+反馈有效且纵向摇杆回中时启动。启动事件在其他抬升模式/预设请求尚未处理时会被
+拒绝并由桥接重试，避免与模式切换同周期被丢弃。
+
+两个本地 Topic 使用 `ChassisMotion.hpp` 定义的消息，无需跨模块回调。
+麦轮发布 `chassis_feedback`，四轮电机力矩和角速度均以车头方向为正。
+启用后 Lift 订阅这份反馈和原有的 `chassis_cmd`，周期发布 `chassis_auto_cmd`。
+`active` 为真时 `vy` 表示沿车头的目标速度（m/s），退出后持续发布释放状态。
+超过 30 ms 未更新时撤销自动推进。未安装底盘消息头的独立抬升工程禁用该功能。
+
+- `DEPLOY` 沿车头前进，双前爪部署，后腿继续调平。
+- `ADVANCE` 两爪到位后，分别计算后驱动力矩最近 10 帧均值（500 Hz 时约 20 ms）。两侧均值均为正且各自较
+  100 ms 前的滚动均值上升至少 `torque_rise`，连续 30 ms 才收腿。任一前爪离开到位范围后重新采样。
+  这是触阶估计，打滑可能漏判。与后抬升丝杆的受阻判据独立。
+- `RETRACT` 只发一次前后收起，维持前进。丝杆受阻保持，等待接管。
+- 全程接受操作手同向纵向输入。连续超出 `y_deadband` 100 ms 恢复手动底盘和后腿
+  自动调平，保留当前前爪预设。时间取自 MC02 接收的 CMD，无法区分 C 板重复转发的
+  同一遥控样本。超时或反馈失效取消自动推进，收腿中断时有有效反馈则保持丝杆位置。
+  放松、失控和前爪故障保留原有优先级。
+
+调试观察 `climb_.phase_`、`drive_`、`climb_.left_base_`、
+`climb_.right_base_` 和 `back_blocked_`。关闭功能时直接采集底盘
+`motor_feedback_[1].torque`、`-motor_feedback_[2].torque` 标定力矩增量。
+
+The MC02 configuration enables the start event on DR16 left down after left middle. Lift reads `chassis_feedback`
+and `chassis_cmd` and publishes `chassis_auto_cmd` with a 30 ms timeout. With valid feedback and
+centered operator Y, the chassis drives straight during deployment, leveling and
+retraction. A sustained rise on both rear drive motors triggers retraction. Holding
+operator Y outside the deadband for 100 ms restores manual drive and leveling.
+Calibrate speed and torque rise on the vehicle before enabling the feature.
+
 ## 已实现功能 / Implemented Behavior
 
 - `RELAX` 清除动作并复位 PID。正常放松时，每周期对每台电机调用一次 `Relax()`。
@@ -63,8 +99,9 @@ feedback. The standalone C-board switch examples below apply only to the bench s
 
 - 前轴反馈无效、故障码大于 1、运行中失能、使能等待达到 50 ms 或控制周期达到
   50 ms 时，前后轴一起进入 `RELAX`，取消原动作。`front_state_` 进入 `RECOVERING`。
-- 仅对反馈有效且状态为 `0xD` 的达妙电机自动清错，间隔至少 100 ms。清错帧替代
-  当拍的失能帧。其他故障需先排查处理。所有在用前轴均反馈 `state == 0` 后回到
+- 对反馈有效且状态大于 1 的达妙电机自动清错，间隔至少 100 ms。清错帧替代当拍
+  的失能帧；`0x04` 等传感器/编码器故障清错未必有效，仍需排查处理。所有在用前轴
+  均反馈 `state == 0` 后回到
   `IDLE`。故障期间及确认恢复当拍的请求全部丢弃。
 - 在 `hero_lift_test.yaml` 下，恢复后左拨杆从上拨到中位选择仅前轴，右拨杆从中位
   拨上展开、拨下收回。左下会启动后轴调平。前轴收到新动作后才请求使能
@@ -72,8 +109,9 @@ feedback. The standalone C-board switch examples below apply only to the bench s
 
 - Invalid front feedback, a state above 1, unexpected disable, a 50 ms enable timeout,
   or a control gap of 50 ms cancels both axes and enters `RELAX` and `RECOVERING`.
-- A valid DM state of `0xD` permits a clear command in place of disable at most once
-  per 100 ms. Investigate other faults separately. All connected front motors must
+- A valid DM fault state (above 1) permits a clear command in place of disable at most
+  once per 100 ms. Clearing may not resolve sensor/encoder faults such as `0x04`; investigate
+  those separately. All connected front motors must
   report disabled (0) to enter `IDLE`. Requests through that tick are discarded.
 - With the bench configuration, move the left switch from top to middle for front
   only, then move the right switch from middle to top to deploy or bottom to retract.

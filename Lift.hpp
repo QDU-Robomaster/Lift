@@ -14,8 +14,10 @@ depends:
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 #include "CMD.hpp"
+#include "LiftClimb.hpp"
 #include "Motor.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
@@ -27,6 +29,11 @@ depends:
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "transform.hpp"
+
+// 单独使用 Lift 的工程可以不安装底盘模块 / Optional on standalone lift builds.
+#if __has_include("ChassisMotion.hpp")
+#include "ChassisMotion.hpp"
+#endif
 
 /**
  * @brief 抬升模式、前轴预设与后轴端点动作事件，在 GetEvent() 上注册。
@@ -41,6 +48,7 @@ enum class LiftEvent : uint8_t
   REAR_DEPLOY,          ///< 后轴向下降端点运动 / Move the rear axis toward the lower stop
   REAR_RETRACT,         ///< 后轴收起 / Retract rear axis
   SET_MODE_FRONT_ONLY,  ///< 前轴测试，后轴零电流 / Front test, rear current off
+  START_CLIMB,          ///< 自动上台阶 / Start climb via ControlBridge
 };
 
 /**
@@ -97,6 +105,7 @@ class Lift
     LibXR::Thread::Priority thread_priority;  ///< 线程优先级 / Thread priority
     const char* euler_topic_name;  ///< 底盘欧拉角 Topic / Chassis Euler angle Topic
     const char* gyro_topic_name;   ///< 底盘角速度 Topic / Chassis angular velocity Topic
+    LiftClimb::Param climb{};
   };
 
   /**
@@ -133,7 +142,8 @@ class Lift
                              .back_block_torque_threshold = 0.0f,
                              .thread_priority = LibXR::Thread::Priority::MEDIUM,
                              .euler_topic_name = "chassis_euler",
-                             .gyro_topic_name = "chassis_gyro"})
+                             .gyro_topic_name = "chassis_gyro",
+                             .climb = {}})
       : param_(param),
         front_left_motor_(&front_left_motor),
         front_right_motor_(&front_right_motor == &front_left_motor ? nullptr
@@ -163,6 +173,8 @@ class Lift
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::FRONT_RETRACT), callback);
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::REAR_DEPLOY), callback);
     lift_event_.Register(static_cast<uint32_t>(LiftEvent::REAR_RETRACT), callback);
+    if (ClimbEnabled())
+      lift_event_.Register(static_cast<uint32_t>(LiftEvent::START_CLIMB), callback);
 
     auto link_callback = LibXR::Callback<uint32_t>::Create(
         [](bool in_isr, Lift* lift, uint32_t event_id)
@@ -193,6 +205,10 @@ class Lift
     euler_suber.StartWaiting();
     gyro_suber.StartWaiting();
 
+#if __has_include("ChassisMotion.hpp")
+    std::optional<ClimbTopics> motion;
+    if (lift->ClimbEnabled()) motion.emplace();
+#endif
     auto last_wakeup = LibXR::Timebase::GetMilliseconds();
     lift->last_update_time_ = LibXR::Timebase::GetMicroseconds();
     while (true)
@@ -209,9 +225,17 @@ class Lift
         gyro_suber.StartWaiting();
       }
 
+#if __has_include("ChassisMotion.hpp")
+      if (motion) motion->Read(lift->drive_);
+#endif
       lift->Update();
       lift->ProcessEvents();
       lift->Control();
+#if __has_include("ChassisMotion.hpp")
+      if (motion)
+        motion->Publish(lift->climb_.Active(), lift->param_.climb.speed,
+                        lift->last_update_time_);
+#endif
       LibXR::Thread::SleepUntil(last_wakeup, 2);
     }
   }
@@ -224,6 +248,55 @@ class Lift
   bool TryRequest(LiftEvent event) { return EventHandler(event, true); }
 
  private:
+#if __has_include("ChassisMotion.hpp")
+  bool ClimbEnabled() const { return param_.climb.enabled; }
+
+  struct ClimbTopics
+  {
+    using Feedback = ChassisMotion::Feedback;
+    using AutoCmd = ChassisMotion::AutoCmd;
+    LibXR::Topic::ASyncSubscriber<CMD::ChassisCMD> op{"chassis_cmd"};
+    LibXR::Topic::ASyncSubscriber<Feedback> feedback{
+        LibXR::Topic::FindOrCreate<Feedback>(ChassisMotion::FEEDBACK_TOPIC)};
+    LibXR::Topic command{
+        LibXR::Topic::FindOrCreate<AutoCmd>(ChassisMotion::AUTO_CMD_TOPIC)};
+
+    ClimbTopics()
+    {
+      op.StartWaiting();
+      feedback.StartWaiting();
+    }
+
+    void Read(LiftClimb::Drive& drive)
+    {
+      if (op.Available())
+      {
+        drive.y = op.GetData().y;
+        drive.cmd_time = op.GetTimestamp();
+        op.StartWaiting();
+      }
+      if (feedback.Available())
+      {
+        const auto& data = feedback.GetData();
+        drive.feedback_time = feedback.GetTimestamp();
+        drive.left = data.wheel_torque[Feedback::REAR_LEFT];
+        drive.right = data.wheel_torque[Feedback::REAR_RIGHT];
+        drive.valid = data.available;
+        feedback.StartWaiting();
+      }
+    }
+
+    // 持续发布释放状态，防止订阅者错过退出当拍 / Repeat release while idle.
+    void Publish(bool active, float speed, LibXR::MicrosecondTimestamp stamp)
+    {
+      AutoCmd data{.active = active, .vy = active ? speed : 0.0f};
+      command.Publish(data, stamp);
+    }
+  };
+#else
+  bool ClimbEnabled() const { return false; }
+#endif
+
   static LibXR::PID<float>::Param LinearPositionParam(LibXR::PID<float>::Param param)
   {
     // Treat the calibrated front travel as linear, including strokes longer than pi.
@@ -261,6 +334,7 @@ class Lift
     Mode mode = Mode::RELAX;
     Preset front = Preset::NONE;
     Preset back = Preset::NONE;
+    bool start_climb = false;
   };
 
   /**
@@ -294,6 +368,13 @@ class Lift
 
     switch (event)
     {
+      case LiftEvent::START_CLIMB:
+        if (!ClimbEnabled() || climb_.Active() || pending_events_.start_climb ||
+            pending_events_.mode_requested || pending_events_.front != Preset::NONE ||
+            pending_events_.back != Preset::NONE)
+          return false;
+        pending_events_.start_climb = true;
+        break;
       case LiftEvent::SET_MODE_AUTOBALANCE:
       case LiftEvent::SET_MODE_FRONT_ONLY:
         pending_events_.mode_requested = true;
@@ -319,6 +400,61 @@ class Lift
     return true;
   }
 
+  // 持有事件锁，只在 Lift 线程执行 / Called under the event lock in the Lift thread.
+  void ProcessClimb(PendingEvents& events)
+  {
+    if (events.mode_requested || events.front != Preset::NONE ||
+        events.back != Preset::NONE)
+    {
+      if (climb_.Active() && !events.mode_requested)
+      {
+        events.mode_requested = true;
+        events.mode = Mode::AUTOBALANCE;
+      }
+      climb_.Cancel();
+      return;
+    }
+    if (!climb_.Active() && !events.start_climb) return;
+    const float tol = param_.climb.angle_tolerance;
+    const bool ready =
+        current_mode_ == Mode::AUTOBALANCE && front_right_motor_ &&
+        back_angle_initialized_ && std::isfinite(back_feedback_.torque) &&
+        euler_age_ <= EULER_TIMEOUT_S && std::isfinite(euler_.Pitch()) &&
+        param_.back_block_speed_threshold > 0 &&
+        std::abs(param_.back_deploy_omega) > param_.back_block_speed_threshold &&
+        param_.back_block_torque_threshold > 0 && std::isfinite(tol) && tol > 0;
+    const bool deployed =
+        front_state_ == FrontState::RUNNING &&
+        std::abs(abs_front_left_angle_ - param_.front_left_deploy_angle) <= tol &&
+        std::abs(abs_front_right_angle_ - param_.front_right_deploy_angle) <= tol;
+    using Action = LiftClimb::Action;
+    switch (climb_.Step(LibXR::Timebase::GetMicroseconds(), param_.climb, drive_,
+                        events.start_climb, ready, deployed))
+    {
+      case Action::START:
+        events.mode_requested = true;
+        events.mode = Mode::AUTOBALANCE;
+        events.front = Preset::DEPLOY;
+        break;
+      case Action::RETRACT:
+        events.front = events.back = Preset::RETRACT;
+        break;
+      case Action::TAKEOVER:
+        events.mode_requested = true;
+        events.mode = Mode::AUTOBALANCE;
+        break;
+      case Action::ABORT:
+        // 未确认上台时停止推进和收腿，避免主动重新伸腿。
+        // Hold a retracting screw on abort. Feedback loss still goes through ControlBack.
+        if (back_action_ == BackAction::RETRACT && back_angle_initialized_ &&
+            !back_blocked_)
+          SetBackHold(true);
+        break;
+      case Action::NONE:
+        break;
+    }
+  }
+
   /// 在控制线程分发模式与预设请求 / Dispatch mode and preset requests in the thread
   void ProcessEvents()
   {
@@ -327,12 +463,13 @@ class Lift
       LibXR::Mutex::LockGuard lock(event_mutex_);
       events = pending_events_;
       pending_events_ = {};
-    }
-
-    // Discard requests through the tick that confirms recovery.
-    if (CheckFrontFault())
-    {
-      return;
+      // Discard requests through the tick that confirms recovery.
+      if (CheckFrontFault())
+      {
+        if (ClimbEnabled()) climb_.Cancel();
+        return;
+      }
+      if (ClimbEnabled()) ProcessClimb(events);
     }
     if (events.mode_requested)
     {
@@ -726,14 +863,14 @@ class Lift
 
   void RelaxFront()
   {
-    // Only the DM communication fault is eligible for automatic clearing.
+    // Periodically retry ClearError for any DM fault state (>1) while recovering.
     const bool CLEAR_DUE =
         front_state_ == FrontState::RECOVERING &&
         (!clear_sent_ || (last_update_time_ - last_clear_time_).ToMicrosecond() >=
                              FRONT_CLEAR_INTERVAL_US);
     auto stop = [&](Motor& motor, const Motor::Feedback& feedback, bool valid)
     {
-      if (CLEAR_DUE && valid && feedback.state == DM_COMMUNICATION_FAULT)
+      if (CLEAR_DUE && valid && feedback.state > 1)
       {
         motor.ClearError();
         last_clear_time_ = last_update_time_;
@@ -758,7 +895,6 @@ class Lift
   }
 
   static constexpr float EULER_TIMEOUT_S = 0.05f;
-  static constexpr uint8_t DM_COMMUNICATION_FAULT = 0x0D;
   static constexpr uint32_t FRONT_ENABLE_TIMEOUT_US = 50000U;
   static constexpr uint32_t FRONT_CLEAR_INTERVAL_US = 100000U;
   static constexpr float BACK_REDUCTION_RATIO = 3591.0f / 187.0f;  ///< M3508 P19
@@ -823,6 +959,8 @@ class Lift
   float blocked_condition_duration_ =
       0.0f;  ///< 受阻条件持续时间累加器 / Blocked condition duration accumulator
   PendingEvents pending_events_{};
+  LiftClimb climb_{};
+  LiftClimb::Drive drive_{};
   LibXR::Mutex event_mutex_;
   LibXR::Event lift_event_;
   LibXR::Thread thread_;
